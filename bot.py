@@ -1,10 +1,13 @@
 """Telegram-Signalbot für Aktien & Krypto (Daten via yfinance, kein API-Key nötig)."""
+import html
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
 from io import StringIO
+from urllib.parse import quote
 from pathlib import Path
 
 import numpy as np
@@ -18,7 +21,7 @@ CRYPTO_TOP_N = 50    # Top-N Kryptos nach Marktkapitalisierung (CoinGecko)
 BITVAVO = "https://api.bitvavo.com/v2"   # Krypto-Kurse direkt von Bitvavo (EUR-Märkte)
 SHORTS_STOCKS = True   # True = bei Aktien auch SHORT-Signale senden
 SHORTS_CRYPTO = True    # True = bei Krypto auch SHORT-/Verkaufs-Signale senden
-MAX_SIGNALS = 15     # maximal so viele Nachrichten pro Lauf (beste Scores zuerst)
+MAX_SIGNALS = 10     # maximal so viele Nachrichten pro Lauf (beste Scores zuerst)
 FALLBACK_STOCKS = ["AAPL", "MSFT", "NVDA", "TSLA", "AMZN", "GOOGL", "META", "AMD", "NFLX", "AVGO"]
 STOCK_TF = ["1h", "1d"]    # Zeitebenen für Aktien (Yahoo: 15m, 30m, 1h, 1d)
 CRYPTO_TF = ["1h", "4h"]   # Zeitebenen für Krypto (Bitvavo: 15m, 30m, 1h, 4h, 1d)
@@ -47,6 +50,19 @@ HTF_CRYPTO = {"15m": "1h", "30m": "1h", "1h": "4h", "4h": "1d"}   # Krypto
 USE_ADX = True         # ADX: Trendstärke
 ADX_MIN = 20           # darunter = Seitwärtsphase: reine Trend-Signale (MACD/Bollinger) werden verworfen
 ADX_STRONG = 25        # ab hier +1 Punkt für Trend-Signale
+# --- Ausreißer-/Sektor-Alarm (Daytrading, Stufe 1: nur Alarm + Auswertung) ---
+SWING_SIGNALS = True   # False = die bisherigen Swing-Signale (1h/4h/1d) nicht mehr senden
+ALERTS = True          # Ausreißer- und Sektor-Alarme an/aus
+ALERT_BARS = 4         # Fenster: letzte 4 abgeschlossene 15m-Kerzen (= 1 Stunde)
+ALERT_Z = 4.0          # Bewegung mindestens so viele "normale Schwankungen" (Sigma) groß
+ALERT_VOL = 3.0        # Volumen mindestens 3x so hoch wie zur selben Tageszeit üblich
+ALERT_MIN_MOVE = {"stock": 0.01, "crypto": 0.015}   # und mindestens 1 % (Aktien) / 1,5 % (Krypto)
+ALERT_COOLDOWN_H = 3   # pro Symbol höchstens alle 3 Stunden ein Alarm
+ALERT_MAX_AGE_MIN = 90 # nur frische Kerzen (keine Alarme aus geschlossenen Märkten)
+ALERT_PERIOD = "30d"   # Yahoo-Historie der 15m-Kerzen
+SECTOR_MIN = 3         # Sektor-Alarm ab 3 Aktien derselben Branche in gleicher Richtung
+MAX_ALERT_MSGS = 6     # maximal so viele Alarm-Nachrichten pro Lauf
+ALERT_H1, ALERT_H3 = 4, 12   # Auswertung: nach 4 Kerzen (1h) und 12 Kerzen (3h) nach dem Einstieg
 # -----------------------------------
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
@@ -181,6 +197,9 @@ def signal_from_rows(r, p, candle):
     return None
 
 
+SECTOR_MAP = {}   # Symbol -> (Sektor, Branche), aus der S&P-500-Liste
+
+
 def get_sp500():
     try:
         r = requests.get("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies",
@@ -188,6 +207,11 @@ def get_sp500():
         r.raise_for_status()
         tab = pd.read_html(StringIO(r.text))[0]
         syms = [x.replace(".", "-") for x in tab["Symbol"].astype(str)]
+        try:
+            for sy, sec, sub in zip(syms, tab["GICS Sector"], tab["GICS Sub-Industry"]):
+                SECTOR_MAP[sy] = (str(sec), str(sub))
+        except Exception as e:
+            print("Branchen nicht ladbar:", e)
         print(f"S&P 500: {len(syms)} Symbole geladen")
         return syms
     except Exception as e:
@@ -341,6 +365,9 @@ def load_log():
     log.setdefault("open", [])
     log.setdefault("closed", [])
     log.setdefault("last_report", "")
+    log.setdefault("alerts_open", [])
+    log.setdefault("alerts_closed", [])
+    log.setdefault("alert_last", {})
     return log
 
 
@@ -512,6 +539,220 @@ def send_chunks(text):
         send(chunk)
 
 
+def detect_outlier(df, stock, min_move):
+    """Sucht eine ungewöhnlich starke Bewegung mit hohem Volumen in den letzten Kerzen (nur abgeschlossene)."""
+    bars = df.iloc[:-1]
+    if len(bars) < ALERT_BARS + 120:
+        return None
+    w = bars.iloc[-ALERT_BARS:]
+    if stock:                                   # Aktien: Übernacht-Lücken nicht mitrechnen
+        w = w[w.index.date == w.index[-1].date()]
+    if len(w) < 2:
+        return None
+    last = w.index[-1]
+    last = last.tz_localize("UTC") if last.tzinfo is None else last
+    if datetime.now(timezone.utc) - last.to_pydatetime() > timedelta(minutes=ALERT_MAX_AGE_MIN):
+        return None                             # veraltet (Markt geschlossen)
+    hist = bars.iloc[:-ALERT_BARS].iloc[-400:]
+    body = hist["Close"] / hist["Open"] - 1
+    g_var, g_vol = body.var(), hist["Volume"].mean()
+    if stock:                                   # Tageszeit-Muster berücksichtigen (Eröffnung/Schluss sind lebhafter)
+        var_t = body.groupby(hist.index.time).var()
+        vol_t = hist["Volume"].groupby(hist.index.time).mean()
+        var_w = sum(v if pd.notna(v) else g_var for v in (var_t.get(t, g_var) for t in w.index.time))
+        exp_vol = sum(vol_t.get(t, g_vol) for t in w.index.time)
+    else:
+        var_w, exp_vol = g_var * len(w), g_vol * len(w)
+    if not (var_w > 0 and exp_vol > 0):
+        return None
+    ret = float(w["Close"].iloc[-1] / w["Open"].iloc[0] - 1)
+    z = ret / (var_w ** 0.5)
+    vr = float(w["Volume"].sum() / exp_vol)
+    if abs(z) < ALERT_Z or vr < ALERT_VOL or abs(ret) < min_move:
+        return None
+    return {"dir": "up" if ret > 0 else "down", "ret": ret, "z": float(z), "vr": vr,
+            "price": float(w["Close"].iloc[-1]), "candle": str(last)}
+
+
+def headlines(sym, crypto=False, n=2):
+    """Bis zu n aktuelle Schlagzeilen aus freien RSS-Feeds. Reiner Text, wird nur angezeigt."""
+    try:
+        if crypto:
+            url = "https://news.google.com/rss/search?q=" + quote(sym.replace("-EUR", "") + " crypto when:1d") + "&hl=en-US&gl=US&ceid=US:en"
+        else:
+            url = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={quote(sym)}&region=US&lang=en-US"
+        r = requests.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+        items = re.findall(r"<item>.*?<title>(.*?)</title>", r.text, re.S)
+        out = []
+        for t in items[:n]:
+            t = re.sub(r"<!\[CDATA\[|\]\]>", "", t)
+            t = html.unescape(re.sub(r"<[^>]+>", "", t)).strip()
+            if t:
+                out.append(t[:110])
+        return out
+    except Exception:
+        return []
+
+
+def _alert_msg(o):
+    crypto = o["kind"] == "crypto"
+    cur = "€" if crypto else "$"
+    arrow = "↑" if o["dir"] == "up" else "↓"
+    d = 2 if o["price"] >= 10 else 4
+    lines = [f"⚡ Ausreißer: {o['sym']} ({'Krypto' if crypto else 'Aktie'}) {arrow} {100 * o['ret']:+.1f}% in {ALERT_BARS * 15} Min",
+             f"Stärke: {abs(o['z']):.1f} Sigma | Volumen {o['vr']:.1f}x üblich | Preis {o['price']:.{d}f} {cur}"]
+    hl = headlines(o["sym"], crypto)
+    if hl:
+        lines += ["Schlagzeilen:"] + ["• " + h for h in hl]
+    else:
+        lines.append("Keine Schlagzeile gefunden.")
+    lines.append("Nur ein Hinweis, kein Handelssignal.")
+    return "\n".join(lines)
+
+
+def _cluster_msg(sub, sector, direction, members):
+    arrow = "↑" if direction == "up" else "↓"
+    members = sorted(members, key=lambda x: -abs(x["z"]))
+    lines = [f"🏭 Sektor-Alarm: {sub} ({sector})",
+             f"{len(members)} Aktien bewegen sich gleichzeitig {arrow}:"]
+    for o in members[:8]:
+        lines.append(f"• {o['sym']} {100 * o['ret']:+.1f}% ({abs(o['z']):.1f} Sigma, Vol {o['vr']:.1f}x)")
+    for o in members[:2]:
+        hl = headlines(o["sym"], False, 2)
+        if hl:
+            lines += [f"Schlagzeilen zu {o['sym']}:"] + ["• " + h for h in hl]
+    lines.append("Nur ein Hinweis, kein Handelssignal.")
+    return "\n".join(lines)
+
+
+def update_alerts(log, data):
+    """Misst, wie sich Alarme danach entwickelt haben (Einstieg 1 Kerze später, nach Gebühren)."""
+    now = datetime.now(timezone.utc)
+    still, done = [], []
+    for a in log["alerts_open"]:
+        if now - datetime.fromisoformat(a["t"]) > timedelta(days=4):
+            continue
+        df = data.get(a["sym"])
+        if df is None or len(df) < 5:
+            still.append(a); continue
+        df = df.iloc[:-1]
+        idx = df.index.tz_localize("UTC") if df.index.tz is None else df.index
+        ts = pd.Timestamp(a["candle"])
+        ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts
+        after = df[idx > ts]
+        if len(after) < 2:
+            still.append(a); continue
+        if a["kind"] == "stock":                    # Aktien: Ausstieg spätestens zum Handelsschluss
+            day = after[after.index.date == after.index[0].date()]
+            ended = len(after) > len(day)
+        else:
+            day, ended = after, False
+        n = len(day) - 1
+        if n >= ALERT_H3:
+            h1, h3 = ALERT_H1, ALERT_H3
+        elif ended:
+            h1, h3 = min(ALERT_H1, n), n
+        else:
+            still.append(a); continue
+        if h3 < 1:
+            continue                                # Einstieg zu spät am Tag, nicht auswertbar
+        entry = float(day["Close"].iloc[0])
+        sign = 1 if a["dir"] == "up" else -1
+        fee = FEE_CRYPTO if a["kind"] == "crypto" else FEE_STOCK
+        def rr(i):
+            return round(sign * (float(day["Close"].iloc[i]) / entry - 1) - 2 * fee, 5)
+        done.append({"id": a["id"], "sym": a["sym"], "kind": a["kind"], "dir": a["dir"],
+                     "cluster": a["cluster"], "sent": a["sent"], "z": round(a["z"], 1),
+                     "vr": round(a["vr"], 1), "t": a["t"], "r1": rr(h1), "r3": rr(h3)})
+    log["alerts_open"] = still
+    log["alerts_closed"] = (log["alerts_closed"] + done)[-4000:]
+    return done
+
+
+def run_alerts(stocks, crypto, log):
+    d_stock = download(stocks, "15m", period=ALERT_PERIOD)
+    d_crypto = fetch_bitvavo(crypto, "15m")
+    data = {**d_stock, **d_crypto}
+    print(f"[Alarm 15m] Daten für {len(d_stock)} Aktien und {len(d_crypto)} Coins")
+    update_alerts(log, data)
+
+    now = datetime.now(timezone.utc)
+    known = {a["id"] for a in log["alerts_open"] + log["alerts_closed"]}
+    found = []
+    for kind, d in (("stock", d_stock), ("crypto", d_crypto)):
+        for sym, df in d.items():
+            try:
+                o = detect_outlier(df, kind == "stock", ALERT_MIN_MOVE[kind])
+            except Exception:
+                continue
+            if not o:
+                continue
+            o.update(sym=sym, kind=kind, id=f"{sym}|{o['candle']}", cluster=False, sent=False)
+            if o["id"] in known:
+                continue
+            la = log["alert_last"].get(sym)
+            if la and now - datetime.fromisoformat(la) < timedelta(hours=ALERT_COOLDOWN_H):
+                continue
+            found.append(o)
+    print(f"{len(found)} neue Ausreißer")
+    if not found:
+        return
+
+    groups = {}
+    for o in found:
+        if o["kind"] == "stock" and o["sym"] in SECTOR_MAP:
+            groups.setdefault((SECTOR_MAP[o["sym"]], o["dir"]), []).append(o)
+    msgs = 0
+    for ((sector, sub), direction), members in groups.items():
+        if len(members) >= SECTOR_MIN and msgs < MAX_ALERT_MSGS:
+            send(_cluster_msg(sub, sector, direction, members))
+            msgs += 1
+            for o in members:
+                o["cluster"] = o["sent"] = True
+    for o in sorted(found, key=lambda x: -abs(x["z"])):
+        if not o["sent"] and msgs < MAX_ALERT_MSGS:
+            send(_alert_msg(o))
+            msgs += 1
+            o["sent"] = True
+
+    stamp = now.isoformat(timespec="minutes")
+    for o in found:
+        log["alerts_open"].append({"id": o["id"], "sym": o["sym"], "kind": o["kind"], "dir": o["dir"],
+                                   "z": o["z"], "vr": o["vr"], "ret": o["ret"], "candle": o["candle"],
+                                   "cluster": o["cluster"], "sent": o["sent"], "t": stamp})
+        log["alert_last"][o["sym"]] = stamp
+        print("Alarm:", o["sym"], o["dir"], f"{o['z']:.1f}σ", "Cluster" if o["cluster"] else "")
+
+
+def alert_stats(label, items):
+    n = len(items)
+    if n == 0:
+        return f"{label}: noch keine"
+    a1 = 100 * sum(x["r1"] for x in items) / n
+    a3 = 100 * sum(x["r3"] for x in items) / n
+    p1 = 100 * sum(1 for x in items if x["r1"] > 0) / n
+    p3 = 100 * sum(1 for x in items if x["r3"] > 0) / n
+    return (f"{label}: {n} | nach 1h Ø {a1:+.2f}% (im Plus {p1:.0f}%) | "
+            f"nach 3h Ø {a3:+.2f}% (im Plus {p3:.0f}%){' ⚠️' if n < 30 else ''}")
+
+
+def build_alert_report(log):
+    closed = log["alerts_closed"]
+    if not closed and not log["alerts_open"]:
+        return ""
+    lines = [f"⚡ Ausreißer-Auswertung ({datetime.now(timezone.utc):%d.%m.%Y})",
+             f"Ausgewertet: {len(closed)} | Noch offen: {len(log['alerts_open'])}", "",
+             "Positiv = die Bewegung setzte sich fort, negativ = sie kehrte um (nach Gebühren):"]
+    for kind, cl, name in (("stock", False, "Aktien einzeln"), ("stock", True, "Aktien im Sektor-Cluster"), ("crypto", False, "Krypto")):
+        for d, arrow in (("up", "↑"), ("down", "↓")):
+            items = [x for x in closed if x["kind"] == kind and x["cluster"] == cl and x["dir"] == d]
+            lines.append(alert_stats(f"{name} {arrow}", items))
+    lines += ["", f"Einstieg wird eine Kerze (15 Min) nach dem Alarm angenommen, nach 1h = {ALERT_H1} Kerzen, nach 3h = {ALERT_H3} Kerzen. "
+              f"Bei Aktien endet die Messung spätestens zum Handelsschluss. Gebühren: {FEE_STOCK * 100:.2f}% Aktien / {FEE_CRYPTO * 100:.2f}% Krypto pro Order. "
+              "⚠️ = unter 30 Alarme, kaum aussagekräftig. Keine Anlageberatung."]
+    return "\n".join(lines)
+
+
 def main():
     if os.environ.get("TEST_MESSAGE"):
         send("✅ Signalbot läuft und ist mit Telegram verbunden.")
@@ -521,6 +762,8 @@ def main():
 
     if os.environ.get("REPORT_NOW"):
         send_chunks(build_report(log))
+        if build_alert_report(log):
+            send_chunks(build_alert_report(log))
         return
 
     stocks = list(dict.fromkeys(get_sp500() + EXTRA_STOCKS))
@@ -581,6 +824,8 @@ def main():
         if NOTIFY_CLOSED:
             send(f"{'✅' if b['net'] > 0 else '❌'} {c['sym']} {c['tf']} {c['side']} beendet: {b['reason']} ({100 * b['net']:+.2f}% nach Gebühren)")
 
+    if not SWING_SIGNALS:
+        found = []
     found.sort(key=lambda x: x[2]["score"], reverse=True)
     print(f"{len(found)} neue Signale, sende die besten {min(len(found), MAX_SIGNALS)}")
     for sym, tf, sig in found[:MAX_SIGNALS]:
@@ -596,9 +841,17 @@ def main():
                                 "candle": sig["candle"],
                                 "sent_at": datetime.now(timezone.utc).isoformat(timespec="minutes")})
 
+    if ALERTS:
+        try:
+            run_alerts(stocks, crypto, log)
+        except Exception as e:
+            print("Alarm-Modul Fehler:", e)
+
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if datetime.now(timezone.utc).hour >= REPORT_HOUR_UTC and log["last_report"] != today:
         send_chunks(build_report(log))
+        if build_alert_report(log):
+            send_chunks(build_alert_report(log))
         log["last_report"] = today
 
     STATE_FILE.write_text(json.dumps(state, indent=1))
